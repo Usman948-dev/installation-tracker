@@ -12,7 +12,7 @@ Admins see time per person, every record, who is running right now, and can expo
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env            # edit values
+cp .env.example .env            # set ADMIN_PASSWORD
 set -a; source .env; set +a
 uvicorn app.main:app --reload
 # open http://localhost:8000
@@ -20,3 +20,9 @@ uvicorn app.main:app --reload
 
 ## Deploy
 See DEPLOY.md.
+
+## Tests
+```bash
+pip install pytest httpx
+pytest -q
+```
