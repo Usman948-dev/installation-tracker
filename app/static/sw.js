@@ -1,6 +1,6 @@
 // Network-first for the app shell (so updates arrive immediately), cache as offline fallback.
 // API calls are never cached: start/finish times must come from the server.
-const CACHE = "install-timer-v1";
+const CACHE = "install-timer-v2";
 const SHELL = ["/", "/style.css", "/app.js", "/manifest.webmanifest",
                "/icons/icon-192.png", "/icons/icon-512.png"];
 

@@ -268,8 +268,8 @@
                   class: "btn sm danger",
                   onclick: async () => {
                     if (!confirm("Delete this record? This can't be undone.")) return;
-                    await api(`/admin/installations/${i.id}`, { method: "DELETE" });
-                    load();
+                    try { await api(`/admin/installations/${i.id}`, { method: "DELETE" }); load(); }
+                    catch (ex) { alert(ex.message); }
                   },
                 }, "Delete"),
               ]))
