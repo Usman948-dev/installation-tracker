@@ -1,14 +1,21 @@
 [Unit]
 Description=Installation Tracker
-After=network.target
+After=network-online.target docker.service
+Wants=network-online.target
 
 [Service]
-User=__USER__
+User=tracker
 WorkingDirectory=/opt/installation-tracker
 EnvironmentFile=/opt/installation-tracker/.env
-ExecStart=/opt/installation-tracker/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000 --proxy-headers --forwarded-allow-ips=127.0.0.1
+ExecStart=/opt/installation-tracker/.venv/bin/uvicorn app.main:app --host __HOST__ --port __PORT__ --proxy-headers --forwarded-allow-ips=*
 Restart=always
 RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/opt/installation-tracker/data
 
 [Install]
 WantedBy=multi-user.target
