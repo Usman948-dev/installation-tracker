@@ -8,8 +8,10 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
+from zoneinfo import ZoneInfo
 
 import jwt
 from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
@@ -21,6 +23,8 @@ DATA_DIR = Path(os.getenv("DATA_DIR", BASE_DIR.parent / "data"))
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 DB_PATH = DATA_DIR / "tracker.db"
 TOKEN_DAYS = int(os.getenv("TOKEN_DAYS", "30"))
+TZ_NAME = os.getenv("TZ_NAME", "Asia/Karachi")
+TZ = ZoneInfo(TZ_NAME)
 
 
 def _load_secret() -> str:
@@ -71,6 +75,9 @@ def init_db():
                 finished_at INTEGER
             );
             CREATE INDEX IF NOT EXISTS idx_inst_user ON installations(user_id, started_at);
+            -- the database itself allows only one running installation per person
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_one_running ON installations(user_id)
+                WHERE finished_at IS NULL;
             """
         )
 
@@ -117,6 +124,11 @@ def _rate_check(key: str):
         raise HTTPException(429, "Too many failed attempts. Wait a few minutes and try again.")
 
 
+def pw_version(password_hash: str) -> str:
+    """Changes when the password changes, which signs out old sessions."""
+    return hashlib.sha256(password_hash.encode()).hexdigest()[:16]
+
+
 def current_user(authorization: Optional[str] = Header(None)) -> dict:
     if not authorization or not authorization.startswith("Bearer "):
         raise HTTPException(401, "Not signed in.")
@@ -126,10 +138,13 @@ def current_user(authorization: Optional[str] = Header(None)) -> dict:
     except (jwt.PyJWTError, KeyError, ValueError):
         raise HTTPException(401, "Session expired. Sign in again.")
     with db() as con:
-        row = con.execute("SELECT id, username, role FROM users WHERE id=?", (uid,)).fetchone()
+        row = con.execute("SELECT id, username, role, password_hash FROM users WHERE id=?", (uid,)).fetchone()
     if not row:
         raise HTTPException(401, "Account no longer exists.")
-    return dict(row)
+    user = dict(row)
+    if payload.get("pv") != pw_version(user.pop("password_hash")):
+        raise HTTPException(401, "Session expired. Sign in again.")
+    return user
 
 
 def worker_only(user: dict = Depends(current_user)) -> dict:
@@ -201,7 +216,9 @@ def login(body: LoginIn, request: Request):
         raise HTTPException(401, "Wrong username or password.")
     _fails.pop(key, None)
     token = jwt.encode(
-        {"sub": str(row["id"]), "exp": now() + TOKEN_DAYS * 86400}, SECRET, algorithm="HS256"
+        {"sub": str(row["id"]), "pv": pw_version(row["password_hash"]),
+         "exp": now() + TOKEN_DAYS * 86400},
+        SECRET, algorithm="HS256"
     )
     return {
         "token": token,
@@ -232,10 +249,13 @@ def start(body: StartIn, user: dict = Depends(worker_only)):
             "SELECT 1 FROM installations WHERE user_id=? AND finished_at IS NULL", (user["id"],)
         ).fetchone():
             raise HTTPException(409, "You already have a running installation. Finish it first.")
-        cur = con.execute(
-            "INSERT INTO installations (user_id, label, started_at) VALUES (?,?,?)",
-            (user["id"], body.label.strip(), now()),
-        )
+        try:
+            cur = con.execute(
+                "INSERT INTO installations (user_id, label, started_at) VALUES (?,?,?)",
+                (user["id"], body.label.strip(), now()),
+            )
+        except sqlite3.IntegrityError:  # two taps arriving at the same moment
+            raise HTTPException(409, "You already have a running installation. Finish it first.")
         row = con.execute("SELECT * FROM installations WHERE id=?", (cur.lastrowid,)).fetchone()
     return {"installation": inst(row), "server_time": now()}
 
@@ -250,10 +270,12 @@ def finish(iid: int, body: FinishIn, user: dict = Depends(worker_only)):
             raise HTTPException(404, "Installation not found.")
         if row["finished_at"]:
             raise HTTPException(409, "This installation is already finished.")
-        con.execute(
-            "UPDATE installations SET finished_at=?, note=? WHERE id=?",
+        cur = con.execute(
+            "UPDATE installations SET finished_at=?, note=? WHERE id=? AND finished_at IS NULL",
             (now(), body.note.strip(), iid),
         )
+        if cur.rowcount == 0:
+            raise HTTPException(409, "This installation is already finished.")
         row = con.execute("SELECT * FROM installations WHERE id=?", (iid,)).fetchone()
     return {"installation": inst(row), "server_time": now()}
 
@@ -338,17 +360,20 @@ def admin_delete_installation(iid: int, _: dict = Depends(admin_only)):
 def export_csv(_: dict = Depends(admin_only)):
     buf = io.StringIO()
     w = csv.writer(buf)
-    w.writerow(["person", "installation", "started_utc", "finished_utc",
+    w.writerow(["person", "installation", "started", "finished",
                 "duration_seconds", "duration_hms", "note"])
 
     def fmt(t):
-        return time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(t)) if t else ""
+        return datetime.fromtimestamp(t, TZ).strftime("%Y-%m-%d %H:%M:%S") if t else ""
+
+    def safe(text):  # stop spreadsheet apps running typed text as a formula
+        return "'" + text if text.startswith(("=", "+", "-", "@", "\t", "\r")) else text
 
     for r in _admin_rows(None, 100000):
         d = r["duration_seconds"]
         hms = f"{d // 3600:02d}:{d % 3600 // 60:02d}:{d % 60:02d}" if d is not None else ""
-        w.writerow([r["username"], r["label"], fmt(r["started_at"]), fmt(r["finished_at"]),
-                    d if d is not None else "", hms, r["note"]])
+        w.writerow([safe(r["username"]), safe(r["label"]), fmt(r["started_at"]), fmt(r["finished_at"]),
+                    d if d is not None else "", hms, safe(r["note"])])
     return Response(
         buf.getvalue(),
         media_type="text/csv",
